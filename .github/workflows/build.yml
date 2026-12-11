@@ -1,0 +1,192 @@
+name: Build ESP
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.2.1'
+      - name: Tulis source
+        run: |
+          mkdir -p src/main/java/vesp/mixin src/main/resources/assets/vesp/lang
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'vizko-esp'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id 'fabric-loom' version '1.14-SNAPSHOT' }
+          version = '1.0.0'
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.21.11'
+              mappings 'net.fabricmc:yarn:1.21.11+build.4:v2'
+              modImplementation 'net.fabricmc:fabric-loader:0.18.4'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.141.1+1.21.11'
+          }
+          java { sourceCompatibility = JavaVersion.VERSION_21; targetCompatibility = JavaVersion.VERSION_21 }
+          EOF
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {"schemaVersion":1,"id":"vesp","version":"1.0.0","name":"Vizko ESP","environment":"client",
+           "entrypoints":{"client":["vesp.Esp"]},"mixins":["vesp.mixins.json"],
+           "depends":{"minecraft":"1.21.11","fabric-api":"*"}}
+          EOF
+          cat > src/main/resources/vesp.mixins.json <<'EOF'
+          {"required":true,"package":"vesp.mixin","compatibilityLevel":"JAVA_21",
+           "client":["FovInvoker"],"injectors":{"defaultRequire":1}}
+          EOF
+          cat > src/main/resources/assets/vesp/lang/en_us.json <<'EOF'
+          {"key.vesp.toggle":"ESP Player On/Off","key.category.vesp.main":"Vizko ESP"}
+          EOF
+          cat > src/main/java/vesp/mixin/FovInvoker.java <<'EOF'
+          package vesp.mixin;
+          import net.minecraft.client.render.Camera;
+          import net.minecraft.client.render.GameRenderer;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.gen.Invoker;
+          @Mixin(GameRenderer.class)
+          public interface FovInvoker {
+              @Invoker("getFov")
+              float vesp$getFov(Camera camera, float tickDelta, boolean changing);
+          }
+          EOF
+          cat > src/main/java/vesp/Esp.java <<'EOF'
+          package vesp;
+          import java.util.*;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.render.Camera;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.Identifier;
+          import net.minecraft.util.math.MathHelper;
+          import net.minecraft.util.math.Vec3d;
+
+          public class Esp implements ClientModInitializer {
+              static final int COLOR = 0x99FFFFFF; // putih, opacity 60%
+              // minX,maxX,minY,maxY,minZ,maxZ (piksel model)
+              static final double[][] PARTS = {
+                  {-4,4,24,32,-4,4}, {-4,4,12,24,-2,2},
+                  {-8,-4,12,24,-2,2}, {4,8,12,24,-2,2},
+                  {-4,0,0,12,-2,2}, {0,4,0,12,-2,2}
+              };
+              boolean on = false;
+
+              public void onInitializeClient() {
+                  KeyBinding key = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                      "key.vesp.toggle", 86, KeyBinding.Category.create(Identifier.of("vesp", "main"))));
+                  ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+                      while (key.wasPressed()) {
+                          on = !on;
+                          if (mc.player != null) mc.player.sendMessage(Text.literal("ESP " + (on ? "ON" : "OFF")), true);
+                      }
+                  });
+                  HudRenderCallback.EVENT.register((ctx, counter) -> {
+                      if (on) render(ctx, counter.getTickProgress(false));
+                  });
+              }
+
+              void render(DrawContext ctx, float td) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (mc.world == null || mc.player == null) return;
+                  Camera cam = mc.gameRenderer.getCamera();
+                  int w = ctx.getScaledWindowWidth(), h = ctx.getScaledWindowHeight();
+                  float fov = ((vesp.mixin.FovInvoker) mc.gameRenderer).vesp$getFov(cam, td, true);
+                  double f = (h / 2.0) / Math.tan(Math.toRadians(fov) / 2);
+                  double y = Math.toRadians(cam.getYaw()), p = Math.toRadians(cam.getPitch());
+                  Vec3d fw = new Vec3d(-Math.sin(y) * Math.cos(p), -Math.sin(p), Math.cos(y) * Math.cos(p));
+                  Vec3d rt = new Vec3d(-Math.cos(y), 0, -Math.sin(y));
+                  Vec3d up = new Vec3d(-Math.sin(y) * Math.sin(p), Math.cos(p), Math.cos(y) * Math.sin(p));
+
+                  for (PlayerEntity pl : mc.world.getPlayers()) {
+                      if (pl == mc.player || pl.isSpectator()) continue;
+                      Vec3d base = pl.getLerpedPos(td);
+                      double by = Math.toRadians(MathHelper.lerpAngleDegrees(td, pl.lastBodyYaw, pl.bodyYaw));
+                      boolean flat = pl.isSwimming() || pl.isGliding() || pl.isSleeping();
+                      List<List<double[]>> hulls = new ArrayList<>();
+                      for (double[] b : PARTS) {
+                          List<double[]> pts = new ArrayList<>();
+                          for (int i = 0; i < 8; i++) {
+                              double s = 0.9375 / 16;
+                              double x = b[(i & 1)] * s, py = b[2 + ((i >> 1) & 1)] * s, z = b[4 + ((i >> 2) & 1)] * s;
+                              if (flat) { double t = py; py = z + 0.3; z = t - 0.9; }
+                              else if (pl.isSneaking() && b[2] >= 12) py -= 0.2;
+                              Vec3d d = base.add(x * Math.cos(by) - z * Math.sin(by), py, x * Math.sin(by) + z * Math.cos(by))
+                                  .subtract(cam.getCameraPos());
+                              double depth = d.dotProduct(fw);
+                              if (depth < 0.05) break;
+                              pts.add(new double[]{w / 2.0 + d.dotProduct(rt) * f / depth, h / 2.0 - d.dotProduct(up) * f / depth});
+                          }
+                          if (pts.size() == 8) hulls.add(hull(pts));
+                      }
+                      fill(ctx, hulls, w, h);
+                  }
+              }
+
+              static double cross(double[] o, double[] a, double[] b) {
+                  return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+              }
+
+              static List<double[]> hull(List<double[]> p) {
+                  p.sort((a, b) -> a[0] != b[0] ? Double.compare(a[0], b[0]) : Double.compare(a[1], b[1]));
+                  List<double[]> out = new ArrayList<>();
+                  for (int pass = 0; pass < 2; pass++) {
+                      int start = out.size();
+                      for (double[] q : p) {
+                          while (out.size() >= start + 2 && cross(out.get(out.size() - 2), out.get(out.size() - 1), q) <= 0)
+                              out.remove(out.size() - 1);
+                          out.add(q);
+                      }
+                      out.remove(out.size() - 1);
+                      Collections.reverse(p);
+                  }
+                  return out;
+              }
+
+              // Gabungkan semua bagian per baris supaya opacity rata (tidak dobel)
+              static void fill(DrawContext ctx, List<List<double[]>> hulls, int w, int h) {
+                  double min = h, max = 0;
+                  for (List<double[]> poly : hulls)
+                      for (double[] q : poly) { min = Math.min(min, q[1]); max = Math.max(max, q[1]); }
+                  for (int row = Math.max(0, (int) min); row < Math.min(h, Math.ceil(max)); row++) {
+                      double sy = row + 0.5;
+                      List<int[]> spans = new ArrayList<>();
+                      for (List<double[]> poly : hulls) {
+                          double lo = 1e9, hi = -1e9;
+                          for (int i = 0; i < poly.size(); i++) {
+                              double[] a = poly.get(i), b = poly.get((i + 1) % poly.size());
+                              if ((a[1] <= sy) == (b[1] <= sy)) continue;
+                              double x = a[0] + (sy - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+                              lo = Math.min(lo, x); hi = Math.max(hi, x);
+                          }
+                          int l = (int) Math.max(0, Math.round(lo)), r = (int) Math.min(w, Math.round(hi));
+                          if (r > l) spans.add(new int[]{l, r});
+                      }
+                      spans.sort(Comparator.comparingInt(s -> s[0]));
+                      for (int i = 0; i < spans.size();) {
+                          int l = spans.get(i)[0], r = spans.get(i)[1];
+                          while (++i < spans.size() && spans.get(i)[0] <= r) r = Math.max(r, spans.get(i)[1]);
+                          ctx.fill(l, row, r, row + 1, COLOR);
+                      }
+                  }
+              }
+          }
+          EOF
+      - run: gradle build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vizko-esp
+          path: build/libs/*.jar
